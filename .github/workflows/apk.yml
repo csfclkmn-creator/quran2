@@ -143,7 +143,7 @@ jobs:
             -dname "CN=Quran Teacher, O=Quran Teacher, L=Cairo, C=EG"
           ls -l release.keystore
 
-      - name: Sign the release APK with v1 + v2 + v3
+      - name: Sign the release APK with v2 + v3
         run: |
           set -euo pipefail
           KPASS="$(cat kspass.txt)"
@@ -165,10 +165,10 @@ jobs:
             --out quran2-release.apk signed.apk
           echo "=== apksigner verify (signed release APK) ===" | tee verify.txt
           "$BT/apksigner" verify --verbose --print-certs quran2-release.apk | tee -a verify.txt
-          grep -q "Verified using v1 scheme (JAR signing): true" verify.txt
+          # minSdk is 24, so v1 (JAR) signing is not used; v2+v3 cover Android 7.0+
           grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" verify.txt
           grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" verify.txt
-          echo "all three signature schemes verified"
+          echo "v2+v3 signature schemes verified"
           sha256sum quran2-release.apk | tee sha256-signed.txt
           stat -c '%n %s bytes' quran2-release.apk
 
