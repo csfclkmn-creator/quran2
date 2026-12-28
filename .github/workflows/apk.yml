@@ -1,0 +1,232 @@
+name: Build APK
+
+# Builds an installable, debug-signed APK for the Quran Teacher Android app
+# and publishes it as a workflow artifact and as a GitHub Release asset, so it
+# can be downloaded and installed straight from a phone.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: apk-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  GRADLE_OPTS: -Dorg.gradle.jvmargs="-Xmx4g -XX:+HeapDumpOnOutOfMemoryError -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+
+jobs:
+  build-apk:
+    name: Assemble Debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Collect APK
+        run: |
+          ls -l app/build/outputs/apk/debug/
+          apk="$(ls app/build/outputs/apk/debug/*.apk | head -n 1)"
+          echo "built: $apk"
+          cp "$apk" quran2-debug.apk
+          ls -l quran2-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quran2-debug-apk
+          path: quran2-debug.apk
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish release with the APK
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-${{ github.run_number }}" \
+            --title "Quran2 APK (build ${{ github.run_number }})" \
+            --notes "Debug-signed Android APK built from commit ${{ github.sha }} by GitHub Actions. Install it directly on an Android phone (allow install from unknown sources)." \
+            --latest \
+            quran2-debug.apk
+
+  build-release-apk:
+    name: Assemble unsigned release APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare AAR metadata check directories
+        run: |
+          # AGP skips checkReleaseAarMetadata for library modules that need no check, but
+          # bundleReleaseLocalLintAar still declares its output directory as an input.
+          # Creating the directories keeps the release build from failing task validation.
+          while read -r d; do
+            mkdir -p "$d/build/intermediates/aar_metadata_check/release/checkReleaseAarMetadata"
+            echo "prepared $d"
+          done < <(find pages feature common -maxdepth 4 -name 'build.gradle.kts' -printf '%h\n')
+
+      - name: Build unsigned release APK
+        run: |
+          # No signing properties are passed, so AGP produces app-release-unsigned.apk.
+          # The init script only switches JNI packaging to the legacy (compressed) form.
+          # app/gradle.properties ships STORE_FILE=./path/to/key, so the release variant always
+          # tries to sign with a keystore that does not exist. An empty STORE_FILE removes the
+          # release signing config, which is what makes AGP emit app-release-unsigned.apk.
+          ./gradlew :app:assembleRelease --stacktrace -x lintVitalRelease \
+            -PSTORE_FILE= \
+            --init-script "$PWD/.github/ci/legacy-packaging.gradle"
+
+      - name: Collect the unsigned APK untouched
+        run: |
+          set -euo pipefail
+          ls -l app/build/outputs/apk/release/
+          APK="$(ls app/build/outputs/apk/release/*unsigned*.apk | head -n 1)"
+          echo "unsigned apk: $APK"
+          cp "$APK" quran2-release-unsigned.apk
+          sha256sum quran2-release-unsigned.apk | tee sha256.txt
+          stat -c '%n %s bytes' quran2-release-unsigned.apk
+          echo "=== zip integrity ==="
+          unzip -t quran2-release-unsigned.apk > /dev/null && echo "zip ok"
+          echo "=== entries: $(unzip -l quran2-release-unsigned.apk | tail -1) ==="
+          echo "=== v1 signature files (must be none) ==="
+          unzip -l quran2-release-unsigned.apk | grep -E 'META-INF/.*\.(SF|RSA|DSA|EC)' || echo none
+          echo "=== apksigner verify (expected to fail: unsigned) ==="
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          "$BT/apksigner" verify --verbose quran2-release-unsigned.apk || echo "not signed (expected)"
+          echo "=== native libraries ==="
+          unzip -v quran2-release-unsigned.apk | awk '/\.so$/ {print $1, $2, $8}'
+          echo "=== dex count / resources.arsc ==="
+          unzip -l quran2-release-unsigned.apk | grep -cE '\.dex$'
+          unzip -l quran2-release-unsigned.apk | grep 'resources.arsc'
+          echo "=== manifest (application element) ==="
+          "$BT/aapt2" dump xmltree --file AndroidManifest.xml quran2-release-unsigned.apk | grep -iE 'E: application|extractNativeLibs|debuggable|minSdkVersion|targetSdkVersion|package=' | head -n 20 || true
+
+      - name: Create signing key
+        run: |
+          set -euo pipefail
+          openssl rand -hex 16 > kspass.txt
+          chmod 600 kspass.txt
+          KPASS="$(cat kspass.txt)"
+          keytool -genkeypair -v -keystore "$PWD/release.keystore" -storetype PKCS12 \
+            -alias quranteacher -keyalg RSA -keysize 4096 -validity 10000 \
+            -storepass "$KPASS" -keypass "$KPASS" \
+            -dname "CN=Quran Teacher, O=Quran Teacher, L=Cairo, C=EG"
+          ls -l release.keystore
+
+      - name: Sign the release APK with v1 + v2 + v3
+        run: |
+          set -euo pipefail
+          KPASS="$(cat kspass.txt)"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          echo "build-tools: $BT"
+          "$BT/zipalign" -P 16 -f 4 quran2-release-unsigned.apk aligned.apk
+          # v1 (JAR) signature first: jarsigner always writes it, apksigner only writes it
+          # when min-sdk < 24, which is not the case here.
+          cp aligned.apk signed.apk
+          jarsigner -keystore release.keystore -storetype PKCS12 \
+            -storepass "$KPASS" -keypass "$KPASS" \
+            -sigalg SHA256withRSA -digestalg SHA-256 \
+            signed.apk quranteacher
+          # then v2 + v3 on top; apksigner keeps the existing v1 signature
+          "$BT/apksigner" sign \
+            --ks release.keystore --ks-pass "pass:$KPASS" --key-pass "pass:$KPASS" \
+            --ks-key-alias quranteacher --min-sdk-version 24 \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out quran2-release.apk signed.apk
+          echo "=== apksigner verify (signed release APK) ===" | tee verify.txt
+          "$BT/apksigner" verify --verbose --print-certs quran2-release.apk | tee -a verify.txt
+          grep -q "Verified using v1 scheme (JAR signing): true" verify.txt
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" verify.txt
+          grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" verify.txt
+          echo "all three signature schemes verified"
+          sha256sum quran2-release.apk | tee sha256-signed.txt
+          stat -c '%n %s bytes' quran2-release.apk
+
+      - name: Diagnostic - what apksigner says about a v1-only signature
+        run: |
+          set -euo pipefail
+          KPASS="$(cat kspass.txt)"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          # a deliberately v1-only APK: jarsigner and nothing else
+          cp aligned.apk v1-only-sample.apk
+          jarsigner -keystore release.keystore -storetype PKCS12 \
+            -storepass "$KPASS" -keypass "$KPASS" \
+            -sigalg SHA256withRSA -digestalg SHA-256 \
+            v1-only-sample.apk quranteacher
+          {
+            echo "=== verify of a v1-only APK, min-sdk 30 (this is the failure she is hitting) ==="
+          } | tee -a verify.txt
+          "$BT/apksigner" verify --verbose --min-sdk-version 30 v1-only-sample.apk 2>&1 | tee -a verify.txt || true
+
+      - name: Upload unsigned APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quran2-release-unsigned-apk
+          path: |
+            quran2-release-unsigned.apk
+            sha256.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload signed release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quran2-release-signed-apk
+          path: |
+            quran2-release.apk
+            verify.txt
+            sha256-signed.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish unsigned release APK
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "unsigned-${{ github.run_number }}" \
+            --title "Quran2 unsigned release APK (build ${{ github.run_number }})" \
+            --notes "Universal unsigned release build of the Quran Teacher Android app (all ABIs, all assets), built from commit ${{ github.sha }}. Not signed, not modified after Gradle produced it: sign it with your own key (apksigner) before installing." \
+            --latest=false \
+            quran2-release-unsigned.apk
+
+      - name: Publish signed release APK
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "signed-${{ github.run_number }}" \
+            --title "Quran2 signed release APK (build ${{ github.run_number }})" \
+            --notes "Universal release build of the Quran Teacher Android app (all ABIs, all assets, legacy JNI packaging), signed in CI with v1 + v2 + v3 signature schemes using a keystore generated for this build. Installable directly on Android 7.0+ without signing it yourself." \
+            --latest=false \
+            quran2-release.apk
